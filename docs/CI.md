@@ -17,6 +17,7 @@ Related: [CLI.md](./CLI.md#vib-run), [CONFIG.md](./CONFIG.md#reporters).
 - [Repeat and flaky policy](#repeat-and-flaky-policy)
 - [Traces on failure](#traces-on-failure)
 - [Manifest and checks in CI](#manifest-and-checks-in-ci)
+- [Checking repository lockfile changes](#checking-repository-lockfile-changes)
 
 ## A `ci` profile
 
@@ -320,3 +321,9 @@ transcript of a CI-only failure is one click away. (A `vib show-trace` pretty-pr
 - `--check` (or `check: true` in the profile) runs `vib check` as part of the gate.
   `failed` checks fail the run; `warned` ones are annotations only. Tune them with
   `checks.allow` and `checks.severity` ([CONFIG.md](./CONFIG.md#checks)).
+
+## Checking repository lockfile changes
+
+When reviewing a dependency update here, run `npm ci` on a clean checkout with npm 10 as well as the newer npm in use. A newer resolver can omit the copy of esbuild under Vitest and its platform packages. npm 10 then stops before the tests start.
+
+For a lockfile-only repair, use `npm install --package-lock-only --ignore-scripts` with npm 10. Review the resulting diff, then run `npm ci`, `npm ls --all`, the build and the modern and legacy fixture profiles. The published package excludes this repository lockfile.
