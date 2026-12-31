@@ -708,6 +708,120 @@ describe('Runner: --update', () => {
     )
   })
 
+  it('keeps protected paths when an object disappears, an array shrinks or a value changes shape', async () => {
+    const echo = echoCase('ok')
+    const cases = {
+      'missing.json': {
+        ...echo,
+        expect: { ...echo.expect, receipt: { $schema: true } },
+      },
+      'partial.json': {
+        ...echo,
+        expect: { ...echo.expect, receipt: { $partial: true } },
+      },
+      'array.json': {
+        ...echo,
+        expect: { content: [...echo.expect.content, { links: [{ href: { $type: 'string' } }] }] },
+      },
+      'shape.json': {
+        ...echo,
+        expect: { content: [{ type: 'text', text: { 'a.b': { $ref: './shared/id.json' } } }] },
+      },
+      'capture.json': {
+        steps: [
+          { ...echo, capture: { id: 'content[0].text' } },
+          { ...echo, expect: { ...echo.expect, receipt: { ids: ['prefix-{{id}}'] } } },
+        ],
+      },
+      'reference.json': {
+        steps: [
+          { ...echo, capture: { id: 'content[0].text' } },
+          {
+            ...echoCase('other'),
+            expect: { content: [{ type: 'text', text: { $ref: './shared/captured.json' } }] },
+          },
+        ],
+      },
+    }
+    const options = suite({
+      ...cases,
+      'shared/id.json': { $regex: '^id-' },
+      'shared/captured.json': { $oneOf: ['{{id}}', 'fallback'] },
+    })
+    const expected: Record<string, string> = {
+      'missing.json': 'receipt ($schema)',
+      'partial.json': 'receipt ($partial)',
+      'array.json': 'content[1].links[0].href ($type)',
+      'shape.json': 'content[0].text["a.b"] ($ref',
+      'capture.json': 'receipt.ids[0]',
+      'reference.json': 'content[0].text.$oneOf[0]',
+    }
+    for (const updateAll of [false, true]) {
+      const { result, events } = await run({ ...options, update: true, updateAll })
+      expect(result.exitCode).toBe(1)
+      expect(result.summary).toMatchObject({ failed: Object.keys(cases).length, updated: 0 })
+      for (const [file, original] of Object.entries(cases)) {
+        const { reason, updateSkipped } = outcomeOf(events, file)
+        expect(updateSkipped?.reason).toContain(expected[file])
+        expect(reason).toContain('edit')
+        expect(reason).not.toContain('rerun with --update=all')
+        expect(fs.readFileSync(path.join(options.rootDir, 'cases', file), 'utf8')).toBe(
+          `${JSON.stringify(original, null, 2)}\n`,
+        )
+      }
+    }
+  })
+
+  it('retains optional assertions and removes obsolete plain values in the same update', async () => {
+    const optional = {
+      trace: { $ignore: true },
+      tag: { $oneOf: ['ok', { $ignore: true }] },
+      id: { $ref: './shared/optional.json' },
+    }
+    const original = {
+      ...echoCase('ok'),
+      expect: {
+        content: [{ type: 'text', text: 'old' }, 'old tail'],
+        extra: { id: 1 },
+        ...optional,
+      },
+    }
+    const options = suite({ 'ordinary.json': original, 'shared/optional.json': { $ignore: true } })
+    const { result } = await run({ ...options, update: true })
+    expect(result.summary.updated).toBe(1)
+    const file = path.join(options.rootDir, 'cases', 'ordinary.json')
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).expect).toEqual({
+      ...echoCase('ok').expect,
+      ...optional,
+    })
+    expect((await run(options)).result.exitCode).toBe(0)
+  })
+
+  it('discards all proposed updates if a later step blocks the flow', async () => {
+    const flow = {
+      steps: [
+        { ...echoCase('new'), expect: { content: { $length: 2 } } },
+        { ...echoCase('ok'), expect: { $partial: true, receipt: { id: { $any: true } } } },
+      ],
+      teardown: [echoCase('new', 'old')],
+    }
+    const options = suite({ 'flow.json': flow, 'independent.json': echoCase('new', 'old') })
+    const file = path.join(options.rootDir, 'cases', 'flow.json')
+    const before = fs.readFileSync(file, 'utf8')
+    const { result, events } = await run({ ...options, update: true, updateAll: true })
+    expect(result.summary).toMatchObject({ failed: 1, updated: 1 })
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    expect(outcomeOf(events, 'independent.json').status).toBe('updated')
+    const blocked = outcomeOf(events, 'flow.json')
+    expect(blocked.reason).toContain('Step 2')
+    expect(blocked.updateSkipped?.reason).toContain('receipt.id ($any)')
+    const ended = ofType(events, 'step:end').filter((event) => event.case.id.endsWith('flow.json'))
+    expect(ended.map((event) => event.step.index)).toEqual([0, 1, 2])
+    expect(ended.map((event) => event.status)).toEqual(['failed', 'failed', 'failed'])
+    expect(blocked.steps?.map((entry) => entry.status)).toEqual(ended.map((event) => event.status))
+    expect(result.warnings.join('\n')).not.toContain('replaced')
+  })
+
   it('reports why expectError is not rewritten (updateSkipped, never silent)', async () => {
     const { events, result } = await run(
       suite(

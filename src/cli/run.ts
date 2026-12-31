@@ -64,7 +64,7 @@ export const runHelp: CommandHelp = {
     { flag: '--concurrency <n>', text: 'Workers per server, one session each (flows never split)' },
     {
       flag: '--update[=all]',
-      text: 'Rewrite failing goldens from live output (=all: also matcher goldens)',
+      text: 'Update plain values. =all also replaces matchers where a live value exists.',
     },
     { flag: '--update-manifest', text: 'Accept manifest drift (rewrite or create the lock)' },
     {
