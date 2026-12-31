@@ -484,7 +484,7 @@ reporting through the chosen reporters.
 | `--repeat <n>` | Run every case n times; report pass rates (`flaky: true` gets a floor of 0.5) |
 | `--concurrency <n>` | Workers per server, one session each (flows never split) |
 | `--update` | Patch failing goldens with live output, leaf by leaf |
-| `--update=all` | Also replace mismatched matchers with the literal live value |
+| `--update=all` | Also replace mismatched matchers and `$ref`s where the live value still exists |
 | `--update-manifest` | Accept manifest drift (rewrite the lock, or create it) |
 | `--check` | Also run spec-sanity and description checks (failed checks fail the run) |
 | `--baseline <file>` | Fail only on regressions against a previous `results.json` |
@@ -508,20 +508,32 @@ Files the globs match but that are not cases are skipped: manifest locks (the co
 path, per-server siblings, anything shaped like a lock) and `$ref` fragments (files
 referenced from a case, or in a `shared/` or `fragments/` directory), with one `info:` line.
 
-**`--update`** patches leaves, not files:
+**`--update`** patches individual values and accepts the edits together for each case.
 
 - Only the mismatched plain leaves of a failing `expect` take the live value. Subtrees that
   still match, matchers included, are kept as written. The file keeps its indent width,
   key order, and line endings.
-- A mismatched matcher or `$ref` blocks the rewrite, and the reason names it. With
-  `--update=all` it is replaced by the literal live value, with a warning saying what was
-  replaced.
-- Never rewritten: `expectError`, `expectInputRequired`, `expectTask`, leaves with
-  `{{captures}}`, and files that contain comments. A failing case that was not rewritten
-  reports why (`updateSkipped.reason` in JSON).
+- A mismatched matcher or `$ref` blocks the rewrite. With `--update=all`, a literal
+  value at the same path can replace the assertion. A warning identifies each replacement.
+- Both modes preserve assertions if a server drops a field, shortens an array or changes
+  the shape of a parent. A value of `null` is present. An absent optional field keeps
+  its `$ignore` or other matcher that accepts absence. Obsolete plain values can be removed.
+- Neither mode rewrites `expectError`, `expectInputRequired`, `expectTask`, placeholders
+  (including captures inside a matcher or fragment), or files with comments.
+- If a step fails the case, including in teardown, the runner discards all proposed edits
+  to that case. Successful cases in other files can still update. A skipped update reports
+  why in `updateSkipped.reason` in JSON.
 - Without `--update`, a failure says `Use --update to accept the new output.` only when
   `--update` would actually rewrite it; otherwise it says why not.
 - Rewritten cases are reported as `updated`. `--repeat` is ignored while updating.
+
+For example, `vib record` can recognize a receipt ID as a UUID and write a `$schema`
+matcher for it. If a later build drops the entire receipt, both update modes fail and
+leave the original case intact. The reason names the nested assertion.
+
+```text
+no live value at structuredContent.receipt.id ($schema). Restore the missing path or edit the expectation by hand
+```
 
 **`--json`** prints only the run report (the `results.json` document, shape in
 [CI.md](./CI.md#delta-gating)) on stdout; stderr carries only `warning:` and `error:`
