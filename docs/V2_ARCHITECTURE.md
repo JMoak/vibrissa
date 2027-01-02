@@ -328,12 +328,19 @@ Run-level behavior:
   included — are kept verbatim, and the file keeps its indent, key order and EOL. A mismatched
   matcher or `$ref` blocks the rewrite (the reason names it) unless `updateAll`
   (`--update=all`), which replaces it with the literal value and warns what it replaced.
+  Both modes require a live value at the assertion's own path. A missing key, shorter
+  array or changed container cannot erase a matcher, `$ref` or placeholder. Keys that
+  already accept absence retain their assertions. Plain obsolete values can be removed.
   Never rewritten: `expectError`, `expectInputRequired`, `expectTask`, `{{captured}}` leaves,
   files with comments. A failing case that was not rewritten carries
   `outcome.updateSkipped: { reason }` (plus a warning). Without `update`, a golden failure ends
   with `Use --update to accept the new output.` only when `--update` would rewrite it, else with
   why not; `ExecuteContext.updateHint: false` (vitest bridge, `vib diff`) drops the hint.
-  `--update` forces `repeat` to 1; a flow keeps going after an accepted step.
+  `--update` forces `repeat` to 1. A flow keeps going after an accepted step, but
+  `executeCase` returns updates only if the whole case succeeds, including teardown.
+  A failure discards pending edits and replacement warnings for this file. From the first
+  proposed `step:end`, the runner buffers step events in order until the case verdict is
+  known. A discarded update reports the mismatch as failed. Other files remain independent.
 - `baseline: <results.json>` (the json reporter's file): only regressions fail — case ids
   failing now that did not fail in the baseline (new cases included), and passing cases whose
   mean durationMs grew by more than `baselineLatencyPct` (default 50 %) and at least

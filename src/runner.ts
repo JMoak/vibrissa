@@ -26,6 +26,7 @@ import {
   isMultiStep,
   loadCases,
   opKindOf,
+  placeholdersIn,
   planSteps,
   setIn,
 } from './cases.js'
@@ -379,6 +380,7 @@ interface Failure {
   budget?: { budgetMs: number; actualMs: number }
   /** A mismatch of `expect` (the only field --update rewrites). */
   golden?: boolean
+  updateSkipped?: string
 }
 
 interface StepEvaluation {
@@ -785,12 +787,13 @@ function stepLabel(planned: PlannedStep, ref: StepRef, plan: PlannedStep[]): str
 
 interface Blocked {
   path: string
-  why: 'matcher' | 'placeholder' | 'ref'
+  why: 'matcher' | 'placeholder' | 'ref' | 'missing'
   detail: string
 }
 
 interface Reconciled {
-  value: JsonValue
+  /** Expanded fragments before interpolation, to keep captures inside matchers visible. */
+  template: JsonValue | undefined
   blocked: Blocked[]
   replaced: string[]
 }
@@ -800,9 +803,30 @@ function displayPath(path: string): string {
 }
 
 function matcherNames(value: JsonObject): string {
+  if (Object.hasOwn(value, '$ref')) return `$ref ${short(value.$ref, 60)}`
   return Object.keys(value)
     .filter((key) => key.startsWith('$'))
     .join(' + ')
+}
+
+/** A replacement at an ancestor cannot supply a literal for a missing assertion. */
+function guardRemoval(value: JsonValue, path: string, out: Reconciled): void {
+  if (typeof value === 'string' && value.includes('{{')) {
+    out.blocked.push({ path, why: 'placeholder', detail: value })
+  } else if (Array.isArray(value)) {
+    value.forEach((item, i) => guardRemoval(item, appendIndex(path, i), out))
+  } else if (isObject(value)) {
+    if (isMatcherObject(value)) {
+      out.blocked.push({ path, why: 'missing', detail: matcherNames(value) })
+      return
+    }
+    if (Object.hasOwn(value, '$partial')) {
+      out.blocked.push({ path: displayPath(path), why: 'missing', detail: '$partial' })
+    }
+    for (const [key, child] of Object.entries(value)) {
+      guardRemoval(child, appendKey(path, key), out)
+    }
+  }
 }
 
 /**
@@ -826,21 +850,19 @@ function reconcile(
     out.blocked.push({ path: where, why: 'placeholder', detail: src })
     return src
   }
-  if (isObject(src) && Object.hasOwn(src, '$ref')) {
+  if (isObject(src) && isMatcherObject(src)) {
+    const template = getIn(out.template, matcherPathSegments(path))
+    const capture = placeholdersIn(template, where)[0]
+    if (capture) {
+      out.blocked.push({ path: capture.at, why: 'placeholder', detail: capture.name })
+      return src
+    }
     if (mode === 'all') {
-      out.replaced.push(`${where} ($ref ${short(src.$ref, 60)})`)
+      out.replaced.push(`${where} (${matcherNames(src)})`)
       return escapeDirectives(act)
     }
-    out.blocked.push({ path: where, why: 'ref', detail: String(src.$ref) })
-    return src
-  }
-  if (isMatcherObject(src)) {
-    const names = isObject(src) ? matcherNames(src) : 'matcher'
-    if (mode === 'all') {
-      out.replaced.push(`${where} (${names})`)
-      return escapeDirectives(act)
-    }
-    out.blocked.push({ path: where, why: 'matcher', detail: names })
+    const why = Object.hasOwn(src, '$ref') ? 'ref' : 'matcher'
+    out.blocked.push({ path: where, why, detail: matcherNames(src) })
     return src
   }
   if (isObject(src) && isObject(res) && isObject(act)) {
@@ -853,10 +875,10 @@ function reconcile(
       }
       const child = appendKey(path, key)
       if (!Object.hasOwn(act, key)) {
-        // Gone from the live result: drop it, unless it is a matcher that accepts absence.
-        if (matchValue(res[key] ?? null, undefined, { partial: childPartial }).length === 0) {
+        // A missing key is different from a value of undefined, even under a permissive schema.
+        if (matchValue({ item: res[key] }, {}, { partial: childPartial }).length === 0) {
           result[key] = src[key]
-        }
+        } else guardRemoval(src[key], child, out)
         continue
       }
       result[key] = reconcile(src[key], res[key] ?? null, act[key], child, childPartial, mode, out)
@@ -869,16 +891,23 @@ function reconcile(
     return result
   }
   if (Array.isArray(src) && Array.isArray(res) && Array.isArray(act)) {
+    for (let i = act.length; i < src.length; i++) guardRemoval(src[i], appendIndex(path, i), out)
     return act.map((item, i) =>
       i < src.length
         ? reconcile(src[i], res[i] ?? null, item, appendIndex(path, i), partial, mode, out)
         : escapeDirectives(item),
     )
   }
+  guardRemoval(src, path, out)
   return escapeDirectives(act)
 }
 
 function blockedReason(blocked: Blocked[]): string {
+  const missing = blocked.filter((b) => b.why === 'missing')
+  if (missing.length > 0) {
+    const list = missing.map((b) => `${b.path} (${b.detail})`).join(', ')
+    return `no live value at ${list}. Restore the missing path or edit the expectation by hand`
+  }
   const placeholders = blocked.filter((b) => b.why === 'placeholder')
   if (placeholders.length > 0) {
     return `${placeholders.map((b) => b.path).join(', ')} uses {{captured}} values (accepting live output would freeze them); edit it by hand`
@@ -894,7 +923,7 @@ function blockedReason(blocked: Blocked[]): string {
   }
   if (refs.length > 0) {
     parts.push(
-      `${refs.map((b) => `${b.path} ($ref ${b.detail})`).join(', ')} comes from a shared fragment; edit the fragment`,
+      `${refs.map((b) => `${b.path} (${b.detail})`).join(', ')} comes from a shared fragment; edit the fragment`,
     )
   }
   return `${parts.join('; ')}, or rerun with --update=all to replace ${blocked.length === 1 ? 'it' : 'them'} with the literal live value`
@@ -922,10 +951,10 @@ function planRewrite(
   if (written === undefined || actual === undefined) {
     return { ok: false, why: 'the case file has no "expect" there' }
   }
-  const out: Reconciled = { value: null, blocked: [], replaced: [] }
-  out.value = reconcile(written, resolvedExpect, actual, '', false, mode, out)
+  const out: Reconciled = { template: planned.step.expect, blocked: [], replaced: [] }
+  const value = reconcile(written, resolvedExpect, actual, '', false, mode, out)
   if (out.blocked.length > 0) return { ok: false, why: blockedReason(out.blocked) }
-  return { ok: true, value: out.value, replaced: out.replaced, previous: written }
+  return { ok: true, value, replaced: out.replaced, previous: written }
 }
 
 /** Why --update does not help with a non-`expect` failure. */
@@ -981,14 +1010,29 @@ export async function executeCase(data: TestCase, ctx: ExecuteContext): Promise<
   const scope = { vars, env: ctx.env }
   const observations: CaseExecution['observations'] = []
   const updates: ExpectationUpdate[] = []
+  const replacementWarnings: string[] = []
   const warnings: string[] = []
   const steps: NonNullable<CaseOutcome['steps']> = []
   const mode = ctx.update ?? 'off'
   const hints = ctx.updateHint !== false
   let first: { failure: Failure; label: string; planned?: PlannedStep; index?: number } | undefined
-  let updateSkipped: string | undefined
   let accepted: { expected?: JsonValue; actual?: JsonValue } | undefined
   let operationsMs = 0
+
+  // Once a step proposes an edit, its verdict depends on the rest of the case.
+  const pendingEvents: Array<() => void | Promise<void>> = []
+  function notify(send: () => void | Promise<void>) {
+    if (!multi) return
+    if (updates.length > 0) pendingEvents.push(send)
+    else return send()
+  }
+  function finishStep(entry: (typeof steps)[number]) {
+    steps.push(entry)
+    return notify(() => {
+      const { step, ...result } = entry
+      return ctx.onStepEnd?.(step, result)
+    })
+  }
 
   for (let i = 0; i < plan.length; i++) {
     const planned = plan[i]
@@ -1006,26 +1050,22 @@ export async function executeCase(data: TestCase, ctx: ExecuteContext): Promise<
       if (planned.phase === 'teardown' && err instanceof InterpolationError) {
         // A capture the teardown needs never happened (its step failed or was skipped).
         const reason = `skipped: {{${err.placeholder}}} was never captured (an earlier step failed or was skipped)`
-        steps.push({ step: ref, durationMs: 0, status: 'skipped', reason })
-        if (multi) {
-          await ctx.onStepStart?.(ref)
-          await ctx.onStepEnd?.(ref, { durationMs: 0, status: 'skipped', reason })
-        }
+        await notify(() => ctx.onStepStart?.(ref))
+        await finishStep({ step: ref, durationMs: 0, status: 'skipped', reason })
         continue
       }
       step = planned.step
-      if (multi) await ctx.onStepStart?.(ref)
+      await notify(() => ctx.onStepStart?.(ref))
       const failure: Failure = { kind: 'error', reason: errorText(err) }
       if (!planned.step.ignoreErrors && !first) first = { failure, label, planned, index: i }
       const status: CaseStatus = 'failed'
       const reason = planned.step.ignoreErrors
         ? `ignored (ignoreErrors): ${failure.reason}`
         : failure.reason
-      steps.push({ step: ref, durationMs: 0, status, reason })
-      if (multi) await ctx.onStepEnd?.(ref, { durationMs: 0, status, reason })
+      await finishStep({ step: ref, durationMs: 0, status, reason })
       continue
     }
-    if (multi) await ctx.onStepStart?.(ref)
+    await notify(() => ctx.onStepStart?.(ref))
 
     let evaluation: StepEvaluation
     try {
@@ -1047,7 +1087,7 @@ export async function executeCase(data: TestCase, ctx: ExecuteContext): Promise<
     observations.push({ step: ref, observed: evaluation.observed, planned })
 
     // Golden mismatch: rewrite it (--update), or say whether --update would.
-    let updated = false
+    let proposed: RewritePlan | undefined
     const golden = evaluation.failures.find((f) => f.golden)
     if (golden && step.expect !== undefined) {
       const rewrite = planRewrite(
@@ -1057,19 +1097,12 @@ export async function executeCase(data: TestCase, ctx: ExecuteContext): Promise<
         evaluation.normalized,
         mode === 'all' ? 'all' : 'failing',
       )
-      if (mode !== 'off' && rewrite.ok && rewrite.value !== undefined) {
-        updates.push({ source: [...planned.source, 'expect'], value: rewrite.value })
-        accepted ??= { expected: rewrite.previous, actual: rewrite.value }
-        if (rewrite.replaced?.length) {
-          warnings.push(
-            `Updated ${ctx.caseId ?? 'case'}${multi ? ` (${label})` : ''}: replaced ${rewrite.replaced.join(', ')} with literal values (--update=all).`,
-          )
-        }
+      if (mode !== 'off' && rewrite.ok) {
+        proposed = rewrite
         evaluation.failures = evaluation.failures.filter((f) => f !== golden)
-        updated = true
       } else if (mode !== 'off') {
         golden.reason = `${golden.reason} Not rewritten by --update: ${rewrite.why}.`
-        updateSkipped ??= rewrite.why
+        golden.updateSkipped = rewrite.why
       } else if (hints) {
         golden.reason = rewrite.ok
           ? `${golden.reason} Use --update to accept the new output.`
@@ -1112,7 +1145,7 @@ export async function executeCase(data: TestCase, ctx: ExecuteContext): Promise<
 
     if (planned.phase !== 'teardown') operationsMs += evaluation.durationMs
 
-    let status: CaseStatus = updated ? 'updated' : 'passed'
+    let status: CaseStatus = 'passed'
     let reason: string | undefined
     const failure = evaluation.failures[0]
     if (failure) {
@@ -1129,20 +1162,22 @@ export async function executeCase(data: TestCase, ctx: ExecuteContext): Promise<
         reason = failure.reason
         if (!first) first = { failure, label, planned, index: i }
       }
+    } else if (proposed?.value !== undefined) {
+      status = 'updated'
+      updates.push({ source: [...planned.source, 'expect'], value: proposed.value })
+      accepted ??= { expected: proposed.previous, actual: proposed.value }
+      if (proposed.replaced?.length) {
+        replacementWarnings.push(
+          `Updated ${ctx.caseId ?? 'case'}${multi ? ` (${label})` : ''}: replaced ${proposed.replaced.join(', ')} with literal values (--update=all).`,
+        )
+      }
     }
-    steps.push({
+    await finishStep({
       step: ref,
       durationMs: evaluation.durationMs,
       status,
       ...(reason ? { reason } : {}),
     })
-    if (multi) {
-      await ctx.onStepEnd?.(ref, {
-        durationMs: evaluation.durationMs,
-        status,
-        ...(reason ? { reason } : {}),
-      })
-    }
   }
 
   // Case budget: time spent in server operations (setup + steps, not teardown).
@@ -1175,13 +1210,21 @@ export async function executeCase(data: TestCase, ctx: ExecuteContext): Promise<
     if (f.actual !== undefined) outcome.actual = f.actual
     if (f.budget) outcome.budget = f.budget
     if (mode !== 'off') {
-      const why = f.golden ? updateSkipped : notRewrittenReason(f)
+      const why = f.golden ? f.updateSkipped : notRewrittenReason(f)
       if (why) outcome.updateSkipped = { reason: why }
     }
+    updates.length = 0
+    for (const step of steps) {
+      if (step.status !== 'updated') continue
+      step.status = 'failed'
+      step.reason = 'Expectation changed. No edits were accepted because the case failed.'
+    }
   } else if (accepted) {
+    warnings.push(...replacementWarnings)
     if (accepted.expected !== undefined) outcome.expected = accepted.expected
     if (accepted.actual !== undefined) outcome.actual = accepted.actual
   }
+  for (const send of pendingEvents) await send()
   if (multi) outcome.steps = steps
   return { outcome, observations, updates, warnings, vars }
 }
