@@ -26,10 +26,11 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npx biome ci .
-      - run: npm run build
+      - name: Build once through the package's prepack hook
+        run: npm pack --dry-run --foreground-scripts
       - run: npm test
-      - run: npm run e2e
-      - run: npm pack --dry-run
+      - run: node bin/vib-test.js --config tests/fixtures/echo-server/vibrissa.json
+      - run: node bin/vib-test.js --config tests/fixtures/echo-server/vibrissa.json --profile legacy
 
   release-tooling:
     name: Release tooling / node 24

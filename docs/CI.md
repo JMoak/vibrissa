@@ -322,6 +322,16 @@ transcript of a CI-only failure is one click away. (A `vib show-trace` pretty-pr
   `failed` checks fail the run; `warned` ones are annotations only. Tune them with
   `checks.allow` and `checks.severity` ([CONFIG.md](./CONFIG.md#checks)).
 
+## How this repository checks the package
+
+Each OS and Node combination starts in a clean checkout. `npm pack --dry-run --foreground-scripts`
+runs the same `prepack` build as publication and shows the files npm would include. Both the
+default and legacy Echo checks use that build through `bin/vib-test.js`. A missing build
+therefore fails the CLI check. The legacy profile excludes tasks.
+
+For a standalone check from source, `npm run e2e` still builds first. The release job still
+builds after setting the version so the bundled CLI identifies the version it publishes.
+
 ## Checking repository lockfile changes
 
 When reviewing a dependency update here, run `npm ci` on a clean checkout with npm 10 as well as the newer npm in use. A newer resolver can omit the copy of esbuild under Vitest and its platform packages. npm 10 then stops before the tests start.
