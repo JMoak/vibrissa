@@ -73,6 +73,40 @@ describe('vib run', () => {
     )
   })
 
+  it('shows the same missing assertion in the replay hint and the failed --update report', async () => {
+    const out = capture()
+    const dir = mkTmpDir()
+    const file = path.join(dir, 'receipt.json')
+    const original = JSON.stringify({
+      tool: 'echo',
+      args: { text: 'approved' },
+      expect: {
+        content: [{ type: 'text', text: 'approved' }],
+        structuredContent: { receipt: { id: { $schema: { type: 'string', format: 'uuid' } } } },
+      },
+    })
+    fs.writeFileSync(file, original)
+    const args = ['--config', fixtureConfig, '--cases', file, '--out-dir', dir, '--no-pretty']
+    expect(await runCommand(args)).toBe(1)
+    expect(out.text()).toContain('structuredContent.receipt.id ($schema)')
+    expect(out.text()).not.toContain('Use --update')
+    expect(await runCommand([...args, '--json', '--update'])).toBe(1)
+    const report = JSON.parse(fs.readFileSync(path.join(dir, 'results.json'), 'utf8'))
+    expect(report).toMatchObject({
+      ok: false,
+      summary: { failed: 1, updated: 0 },
+      cases: [
+        {
+          status: 'failed',
+          updateSkipped: {
+            reason: expect.stringContaining('structuredContent.receipt.id ($schema)'),
+          },
+        },
+      ],
+    })
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
   it('exits 1 on empty globs unless --allow-empty', async () => {
     capture()
     const failing = await runCommand(['--config', fixtureConfig, '--cases', 'no/such/dir/**.json'])
